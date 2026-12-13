@@ -43,3 +43,6 @@ app-example
 # generated native folders
 /ios
 /android
+
+# Separately distributed speaker model weights
+/speaker-models/*.onnx

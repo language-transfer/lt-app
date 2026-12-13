@@ -108,6 +108,20 @@ const trackPlayerService = async (): Promise<void> => {
     })
   );
 
+  // A single-button headset may emit a combined play/pause command.
+  TrackPlayer.addEventListener(
+    Event.RemotePlayPause,
+    runSafe(async () => {
+      if (await TrackPlayer.getPlayWhenReady()) {
+        await TrackPlayer.pause();
+        logRemoteAction("pause").then();
+      } else {
+        await TrackPlayer.play();
+        logRemoteAction("play").then();
+      }
+    })
+  );
+
   TrackPlayer.addEventListener(
     Event.RemoteStop,
     runSafe(async () => {

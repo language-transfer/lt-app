@@ -1,0 +1,14 @@
+# Independently downloaded model files
+- Pyannote segmentation 3.0 (quantized ONNX), MIT, Copyright (c) 2022 CNRS.
+  - Original: https://huggingface.co/pyannote/segmentation-3.0
+  - Export: https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2
+  - SHA256 of archive: 24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488
+  - SHA256 of model.int8.onnx: d582f4b4c6b48205de7e0643c57df0df5615a3c176189be3fc461e9d18827b5d (1,540,506 bytes)
+  - Original LICENSE extracted from archive: pyannote-MIT-LICENSE.txt.
+  - The release also contains conversion/example code not used in our implementation.
+- ERes2Net Base 3D-Speaker ONNX model, Apache 2.0 according to original ModelScope metadata.
+  - Original: https://www.modelscope.cn/models/iic/speech_eres2net_base_sv_zh-cn_3dspeaker_16k/summary
+  - ModelScope API with license metadata: https://www.modelscope.cn/api/v1/models/iic/speech_eres2net_base_sv_zh-cn_3dspeaker_16k
+  - Export: https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx
+  - SHA256: f1ee61be04000b50392a63442e5dd9feaea7e81dddd494d3647cf1c3d88a1498 (39,593,762 bytes)
+  - Separate model download; no Apache-licensed implementation code linked or copied. ModelScope card does not specify additional notice details.
