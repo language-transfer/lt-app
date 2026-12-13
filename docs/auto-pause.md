@@ -52,8 +52,3 @@ and pass `autoPauseSilencesIOS: true` in player update options. Verify
 track changes, seeking, playback timing, lock-screen operation, and throttling
 of progress events on real iOS hardware before exposing the app switch.
 No iOS build or functionality is claimed tested.
-
-## Headset controls
-Native auto-pause consumes its current boundary, so a subsequent Play
-command resumes toward the next one. The playback service also handles combined headset play/pause commands.
-Physical headset and lock-screen testing are still required.
