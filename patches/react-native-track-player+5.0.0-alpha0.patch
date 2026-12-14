@@ -103,7 +103,7 @@ index b495b5a..e647fe4 100644
              player.destroy()
 diff --git a/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/service/SilencePauseController.kt b/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/service/SilencePauseController.kt
 new file mode 100644
-index 0000000..003fbd3
+index 0000000..bd234bd
 --- /dev/null
 +++ b/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/service/SilencePauseController.kt
 @@ -0,0 +1,429 @@
@@ -219,7 +219,7 @@ index 0000000..003fbd3
 +
 +    private fun cacheFile(source: Uri, ffmpeg: Boolean): File {
 +        val local = if (source.scheme == "file") source.path?.let { File(it) } else null
-+        val version = if (ffmpeg) "ort-incremental-ffmpeg-v2" else "ort-incremental-android-v2"
++        val version = if (ffmpeg) "ort-incremental-ffmpeg-v3" else "ort-incremental-android-v3"
 +        val identity = "$version|$source|" + (local?.let { "${it.length()}:${it.lastModified()}" } ?: "")
 +        val key = java.security.MessageDigest.getInstance("SHA-256")
 +            .digest(identity.toByteArray()).joinToString("") { "%02x".format(it) }
@@ -538,10 +538,10 @@ index 0000000..003fbd3
 +}
 diff --git a/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/service/SpeakerPauseDetector.kt b/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/service/SpeakerPauseDetector.kt
 new file mode 100644
-index 0000000..dff8b2a
+index 0000000..1fb4840
 --- /dev/null
 +++ b/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/service/SpeakerPauseDetector.kt
-@@ -0,0 +1,360 @@
+@@ -0,0 +1,366 @@
 +package com.doublesymmetry.trackplayer.service
 +
 +import ai.onnxruntime.OnnxTensor
@@ -884,8 +884,14 @@ index 0000000..dff8b2a
 +                val hi = min(gaps.getOrNull(i+1)?.first ?: known,b+32000)
 +                if (a-lo<4000 || hi-b<4000) continue
 +                currentCoroutineContext().ensureActive()
-+                if (dot(embedding(emb,audio.slice(lo,a)),diff)>=.07f &&
-+                    dot(embedding(emb,audio.slice(b,hi)),diff)<=-.07f) {
++                val before = dot(embedding(emb,audio.slice(lo,a)),diff)
++                val required = when {
++                    before >= .07f -> -.07f
++                    // Allow an ambiguous prompt only before a clear student answer.
++                    b-a >= fs && abs(before) < .07f -> -.35f
++                    else -> continue
++                }
++                if (dot(embedding(emb,audio.slice(b,hi)),diff) <= required) {
 +                    onsets.add(b)
 +                    raw.add((a+3200)/16)
 +                    stops.add((a+3200)/16L)
