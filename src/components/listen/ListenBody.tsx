@@ -7,8 +7,10 @@ import {
   Animated,
   Easing,
   Modal,
+  Platform,
   Pressable,
   StyleSheet,
+  Switch,
   Text,
   View,
 } from "react-native";
@@ -204,6 +206,36 @@ const ListenBody = () => {
         </Pressable>
       </View>
 
+      {Platform.OS === "android" && controls.ready && (
+        <Pressable
+          accessibilityRole="switch"
+          accessibilityLabel="Auto-pause before answers"
+          accessibilityState={{ checked: controls.autoPauseEnabled }}
+          style={[styles.autoPauseCard, { borderColor: colors?.text }]}
+          onPress={() => controls.setAutoPauseEnabled(!controls.autoPauseEnabled).catch((error) =>
+            Alert.alert("Unable to change auto-pause", String(error))
+          )}
+        >
+          <View style={styles.autoPauseText}>
+            <Text style={[styles.autoPauseTitle, { color: colors?.text }]}>
+              Auto-pause before answers
+            </Text>
+            <Text style={[styles.autoPauseSubtitle, { color: colors?.text }]}>
+              {controls.autoPauseEnabled
+                ? controls.autoPauseStatus || "Waiting for lesson"
+                : "Off • normal playback"}
+            </Text>
+          </View>
+          <Switch
+            accessible={false}
+            value={controls.autoPauseEnabled}
+            onValueChange={(value) => controls.setAutoPauseEnabled(value).catch((error) =>
+              Alert.alert("Unable to change auto-pause", String(error))
+            )}
+          />
+        </Pressable>
+      )}
+
       <ListenScrubber
         position={controls.position}
         duration={lessonDuration}
@@ -317,6 +349,20 @@ const styles = StyleSheet.create({
     paddingHorizontal: 24,
     paddingBottom: 32,
   },
+  autoPauseCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    alignSelf: "stretch",
+    justifyContent: "space-between",
+    borderWidth: 2,
+    borderRadius: 14,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    gap: 12,
+  },
+  autoPauseText: { flex: 1, gap: 5 },
+  autoPauseTitle: { fontSize: 19, fontWeight: "bold" },
+  autoPauseSubtitle: { fontSize: 13 },
   lessonName: {
     alignItems: "center",
   },

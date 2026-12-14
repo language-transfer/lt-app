@@ -1,7 +1,11 @@
 import { FontAwesome5 } from "@expo/vector-icons";
+import { nativeApplicationVersion, nativeBuildVersion } from "expo-application";
+import { File, Paths } from "expo-file-system";
 import React from "react";
 import {
   ActivityIndicator,
+  Alert,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -35,7 +39,24 @@ type NullableSettingsState = {
 const settingsLoaded = (s: NullableSettingsState): s is SettingsState =>
   Object.values(s).every((v) => v !== null);
 
+// The player service can read this preference even when React is suspended.
+const decoderFlag = () => new File(Paths.document, "analysis-android.enabled");
+
 const SettingsScreen = () => {
+  const [ffmpeg, setFFmpeg] = React.useState(
+    () => Platform.OS === "android" && !decoderFlag().exists
+  );
+  const toggleDecoder = () => {
+    try {
+      const flag = decoderFlag();
+      if (flag.exists) flag.delete();
+      else flag.create();
+      setFFmpeg(!flag.exists);
+    } catch {
+      Alert.alert("Could not save the decoder setting.");
+    }
+  };
+
   const [
     autoDeleteFinished,
     streamQuality,
@@ -101,7 +122,15 @@ const SettingsScreen = () => {
           );
         }}
             />
-            <SettingRow
+            {Platform.OS === "android" && (
+        <SettingRow
+          title="Use FFmpeg for auto-pause"
+          description="On by default. Turn off to use the Android decoder. Turn auto-pause off and back on to apply this to the current lesson. Normal playback stays the same."
+          accessory={<Checkbox checked={ffmpeg} />}
+          onPress={toggleDecoder}
+        />
+      )}
+      <SettingRow
         title="Streaming quality"
         description={
           "When streaming lessons directly from the server, should we use " +
@@ -150,6 +179,11 @@ const SettingsScreen = () => {
           await deleteMetricsToken();
         }}
       />
+      {nativeApplicationVersion && nativeBuildVersion && (
+        <Text style={styles.version}>
+          Version {nativeApplicationVersion} (build {nativeBuildVersion})
+        </Text>
+      )}
     </ScrollView>
   );
 };
@@ -181,6 +215,12 @@ const SettingRow = ({
 );
 
 const styles = StyleSheet.create({
+  version: {
+    marginTop: 20,
+    textAlign: "center",
+    color: "#666",
+    fontSize: 13,
+  },
   body: {
     flex: 1,
     backgroundColor: "#fff",

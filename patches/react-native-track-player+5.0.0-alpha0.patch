@@ -1,7 +1,918 @@
+diff --git a/node_modules/react-native-track-player/android/build.gradle b/node_modules/react-native-track-player/android/build.gradle
+index 763583c..3c777a4 100644
+--- a/node_modules/react-native-track-player/android/build.gradle
++++ b/node_modules/react-native-track-player/android/build.gradle
+@@ -73,6 +73,7 @@ def kotlin_version = getExtOrDefault("kotlinVersion")
+ 
+ dependencies {
+   implementation "com.facebook.react:react-android"
++  implementation "com.microsoft.onnxruntime:onnxruntime-android:1.22.0"
+   implementation "org.jetbrains.kotlin:kotlin-stdlib:$kotlin_version"
+ 
+   // Make sure we're using androidx
+diff --git a/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/module/MusicModule.kt b/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/module/MusicModule.kt
+index 13a6c60..919aa05 100644
+--- a/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/module/MusicModule.kt
++++ b/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/module/MusicModule.kt
+@@ -534,6 +534,7 @@ class MusicModule(reactContext: ReactApplicationContext) : NativeTrackPlayerSpec
+         if (verifyServiceBoundOrReject(callback)) return@launchInScope
+         val bundle = Bundle()
+         bundle.putDouble("duration", musicService.getDurationInSeconds());
++        bundle.putString("autoPauseStatus", musicService.autoPauseStatus)
+         bundle.putDouble("position", musicService.getPositionInSeconds());
+         bundle.putDouble("buffered", musicService.getBufferedPositionInSeconds());
+         callback.resolve(Arguments.fromBundle(bundle))
+diff --git a/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/service/MusicService.kt b/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/service/MusicService.kt
+index b495b5a..e647fe4 100644
+--- a/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/service/MusicService.kt
++++ b/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/service/MusicService.kt
+@@ -59,6 +59,8 @@ import kotlin.system.exitProcess
+ @MainThread
+ class MusicService : HeadlessJsMediaService() {
+     private lateinit var player: QueuedAudioPlayer
++    val autoPauseStatus: String? get() = silencePauses?.status
++    private var silencePauses: SilencePauseController? = null
+     private val binder = MusicBinder()
+     private val scope = MainScope()
+     private lateinit var fakePlayer: ExoPlayer
+@@ -157,7 +159,12 @@ class MusicService : HeadlessJsMediaService() {
+     var playWhenReady: Boolean
+         get() = player.playWhenReady
+         set(value) {
+-            player.playWhenReady = value
++            if (value) {
++                if (silencePauses?.requestPlay() != true) player.playWhenReady = true
++            } else {
++                silencePauses?.cancelPendingPlay()
++                player.playWhenReady = false
++            }
+         }
+ 
+     private var latestOptions: Bundle? = null
+@@ -209,6 +216,7 @@ class MusicService : HeadlessJsMediaService() {
+             wakeMode = playerOptions?.getInt(WAKE_MODE, 0) ?: 0
+         )
+         player = QueuedAudioPlayer(this@MusicService, options)
++        silencePauses = SilencePauseController(this, player.exoPlayer, scope)
+         fakePlayer.release()
+         mediaSession.player = player.forwardingPlayer
+         observeEvents()
+@@ -218,6 +226,9 @@ class MusicService : HeadlessJsMediaService() {
+     fun updateOptions(options: Bundle) {
+         latestOptions = options
+         val androidOptions = options.getBundle(ANDROID_OPTIONS_KEY)
++        if (androidOptions?.containsKey("autoPauseSilences") == true) {
++            silencePauses?.setEnabled(androidOptions.getBoolean("autoPauseSilences"))
++        }
+ 
+         if (androidOptions?.containsKey(AUDIO_OFFLOAD_KEY) == true) {
+             player.setAudioOffload(androidOptions.getBoolean(AUDIO_OFFLOAD_KEY))
+@@ -382,21 +393,24 @@ class MusicService : HeadlessJsMediaService() {
+ 
+     @MainThread
+     fun clear() {
++        silencePauses?.cancelPendingPlay()
+         player.clear()
+     }
+ 
+     @MainThread
+     fun play() {
+-        player.play()
++        if (silencePauses?.requestPlay() != true) player.play()
+     }
+ 
+     @MainThread
+     fun pause() {
++        silencePauses?.cancelPendingPlay()
+         player.pause()
+     }
+ 
+     @MainThread
+     fun stop() {
++        silencePauses?.cancelPendingPlay()
+         player.stop()
+     }
+ 
+@@ -793,6 +807,7 @@ class MusicService : HeadlessJsMediaService() {
+     @MainThread
+     override fun onDestroy() {
+         if (::player.isInitialized) {
++            silencePauses?.close()
+             Timber.d("Releasing media session and destroying player")
+             mediaSession.release()
+             player.destroy()
+diff --git a/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/service/SilencePauseController.kt b/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/service/SilencePauseController.kt
+new file mode 100644
+index 0000000..bd234bd
+--- /dev/null
++++ b/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/service/SilencePauseController.kt
+@@ -0,0 +1,429 @@
++package com.doublesymmetry.trackplayer.service
++
++import android.content.Context
++import android.media.AudioFormat
++import android.media.MediaCodec
++import android.media.MediaExtractor
++import android.media.MediaFormat
++import android.net.Uri
++import androidx.annotation.OptIn
++import androidx.media3.common.MediaItem
++import androidx.media3.common.Player
++import androidx.media3.common.util.UnstableApi
++import androidx.media3.exoplayer.ExoPlayer
++import kotlinx.coroutines.*
++import kotlinx.coroutines.channels.Channel
++import java.io.File
++import java.net.URL
++import java.nio.ByteOrder
++
++/**
++ * Analyze the active lesson locally, then pause on the native playback clock.
++ * Speaker segmentation and verification are entirely on-device.
++ */
++@OptIn(UnstableApi::class)
++internal class SilencePauseController(
++    private val context: Context,
++    private val player: ExoPlayer,
++    private val scope: CoroutineScope
++) : Player.Listener {
++    // Each job owns its progress so late updates cannot leak into the next lesson.
++    private class Progress {
++        @Volatile var text = "Waiting for lesson"
++    }
++    private var progress = Progress()
++    val status: String get() = progress.text
++    private var enabled = false
++    private var uri: Uri? = null
++    private var analysis: Job? = null
++    private var prepared = false
++    private var resumeAfterAnalysis = false
++    private var stops = emptyList<Long>()
++    private var consumedThrough = -1L
++    private var readyThrough = -1L
++    private var guardPlayback = false
++    private var nextIndex = 0
++    private val cache = object : LinkedHashMap<String, List<Long>>(16, 0.75f, true) {
++        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<Long>>?) = size > 100
++    }
++    private val monitor = scope.launch {
++        while (isActive) {
++            if (enabled && player.isPlaying) {
++                val position = player.currentPosition
++                if (nextIndex < stops.size && position >= stops[nextIndex]) {
++                    consumedThrough = stops[nextIndex++]
++                    player.pause()
++                } else if (!prepared && guardPlayback && position+200 >= readyThrough) {
++                    player.pause()
++                    resumeAfterAnalysis = true
++                }
++            }
++            delay(if (enabled && player.isPlaying) 50 else 250)
++        }
++    }
++
++    init { player.addListener(this) }
++
++    fun setEnabled(value: Boolean) {
++        if (enabled == value) return
++        enabled = value
++        if (value) {
++            prepare(false)
++        } else {
++            val resume = resumeAfterAnalysis
++            reset()
++            if (resume) { player.prepare(); player.play() }
++        }
++    }
++
++    /** Return true when the controller will start playback after analysis. */
++    fun requestPlay(): Boolean {
++        if (!enabled) return false
++        return prepare(true)
++    }
++
++    fun cancelPendingPlay() { resumeAfterAnalysis = false }
++
++    private fun reset() {
++        analysis?.cancel()
++        progress = Progress()
++        analysis = null
++        uri = null
++        prepared = false
++        consumedThrough = -1L
++        readyThrough = -1L
++        guardPlayback = false
++        nextIndex = 0
++        stops = emptyList()
++        resumeAfterAnalysis = false
++    }
++
++    private fun arm(position: Long) {
++        // A resume at the stop must not stop again; rewinding re-arms earlier gaps.
++        consumedThrough = position + 25
++        updateIndex()
++    }
++
++    private fun updateIndex() {
++        nextIndex = stops.indexOfFirst { it > consumedThrough }.let { if (it < 0) stops.size else it }
++    }
++
++    private fun cacheFile(source: Uri, ffmpeg: Boolean): File {
++        val local = if (source.scheme == "file") source.path?.let { File(it) } else null
++        val version = if (ffmpeg) "ort-incremental-ffmpeg-v3" else "ort-incremental-android-v3"
++        val identity = "$version|$source|" + (local?.let { "${it.length()}:${it.lastModified()}" } ?: "")
++        val key = java.security.MessageDigest.getInstance("SHA-256")
++            .digest(identity.toByteArray()).joinToString("") { "%02x".format(it) }
++        return File(context.filesDir, "speaker-pauses/$key.txt")
++    }
++
++    private class Timing {
++        var decodeStart = 0L
++        var decodeMs = 0L
++        var modelMs = 0L
++        fun summary() = if (decodeStart == 0L) "cached" else
++            java.lang.String.format(java.util.Locale.ROOT, "decode %.1fs • total %.1fs", decodeMs/1000.0, modelMs/1000.0)
++    }
++
++    private suspend fun analyze(source: Uri, ffmpeg: Boolean, timing: Timing, publish: suspend (List<Long>, Long) -> Unit, report: (String) -> Unit): List<Long> = withContext(Dispatchers.IO) {
++        val file = cacheFile(source, ffmpeg)
++        if (file.exists()) {
++            try {
++                return@withContext file.readLines().filter { it.isNotBlank() }.map { it.toLong() }
++            } catch (_: Exception) {
++                // Rebuild an invalid cache.
++            }
++        }
++        // The channel owns only the PCM blocks not yet taken by this detector.
++        // No second full recording is assembled when using the FFmpeg path.
++        val blocks = Channel<FloatArray>(Channel.UNLIMITED)
++        val decoder = launch(Dispatchers.IO) {
++            var first = true
++            val tail = decodeAudio(context, source, ffmpeg,
++                { timing.decodeStart = android.os.SystemClock.elapsedRealtime() },
++                { block ->
++                    first = false
++                    check(blocks.trySend(block).isSuccess)
++                }, { if (first) report(it) })
++            require(tail.isNotEmpty()) { "Empty audio track" }
++            timing.decodeMs = android.os.SystemClock.elapsedRealtime() - timing.decodeStart
++            blocks.send(tail)
++            blocks.close()
++        }
++        val result = try {
++            // Start model loading in parallel with opening the lesson.
++            val detector = SpeakerPauseDetector(context, report)
++            detector.detect(blocks, publish)
++        } finally {
++            blocks.cancel()
++        }
++        decoder.join()
++        ensureActive()
++        timing.modelMs = android.os.SystemClock.elapsedRealtime() - timing.decodeStart
++        file.parentFile?.mkdirs()
++        val temp = File(file.parentFile, file.name + ".tmp")
++        temp.writeText(result.joinToString("\n"))
++        if (!temp.renameTo(file)) temp.delete()
++        result
++    }
++
++    private fun prepare(wantsPlay: Boolean): Boolean {
++        val source = player.currentMediaItem?.localConfiguration?.uri ?: return false
++        if (source != uri) {
++            reset()
++            uri = source
++        }
++        if (prepared) return false
++        val ffmpeg = !File(context.filesDir, "analysis-android.enabled").exists()
++        val label = if (ffmpeg) "FFmpeg" else "Android"
++        val key = "$label|$source"
++        val cached = cache[key]
++        if (cached != null) {
++            progress.text = "${cached.size} stops • $label • cached"
++            stops = cached
++            prepared = true
++            arm(player.currentPosition)
++            resumeAfterAnalysis = false
++            return false
++        }
++        if (wantsPlay && !player.playWhenReady) {
++            guardPlayback = true
++            if (player.currentPosition+500 < readyThrough) {
++                resumeAfterAnalysis = false
++                return false
++            }
++            resumeAfterAnalysis = true
++        }
++        if (analysis != null) return wantsPlay && !player.playWhenReady
++        // Enabling mid-lesson analyzes in the background, never pausing playback.
++        val timing = Timing()
++        val jobProgress = progress
++        jobProgress.text = "Looking for saved stops"
++        analysis = scope.launch {
++            val found = try {
++                analyze(source, ffmpeg, timing, { partial, horizon ->
++                    withContext(Dispatchers.Main.immediate) {
++                        if (enabled && jobProgress === progress && uri == source) {
++                            val position = player.currentPosition
++                            stops = partial
++                            readyThrough = horizon
++                            // A toggle during playback skips already heard prompts.
++                            if (!guardPlayback) {
++                                arm(position)
++                                if (position+500 < horizon) guardPlayback = true
++                            } else updateIndex()
++                            if (resumeAfterAnalysis && position+500 < horizon) {
++                                resumeAfterAnalysis = false
++                                player.prepare()
++                                player.play()
++                            }
++                        }
++                    }
++                }) { jobProgress.text = it }
++            } catch (cancelled: CancellationException) {
++                throw cancelled
++            } catch (error: Exception) {
++                android.util.Log.w("LTAutoPause", "Could not analyze lesson; playing normally", error)
++                null
++            }
++            if (!enabled || uri != source || jobProgress !== progress) return@launch
++            if (found != null) cache[key] = found
++            stops = found ?: emptyList()
++            progress.text = if (found == null) "Analysis failed during ${jobProgress.text} • normal playback"
++                else "${stops.size} stops • $label • ${timing.summary()}"
++            prepared = true
++            analysis = null
++            if (guardPlayback && readyThrough >= 0) updateIndex() else arm(player.currentPosition)
++            val resume = resumeAfterAnalysis
++            resumeAfterAnalysis = false
++            if (resume) { player.prepare(); player.play() }
++        }
++        return wantsPlay && !player.playWhenReady
++    }
++
++    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
++        if (!enabled) return
++        val shouldPlay = player.playWhenReady || resumeAfterAnalysis
++        reset()
++        if (shouldPlay && mediaItem != null && !prepare(true)) player.play()
++    }
++
++    override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
++        if (enabled && oldPosition.mediaItemIndex == newPosition.mediaItemIndex) {
++            arm(newPosition.positionMs)
++            if (!prepared && resumeAfterAnalysis && newPosition.positionMs+500 < readyThrough) {
++                resumeAfterAnalysis = false
++                player.play()
++            }
++        }
++    }
++
++    fun close() {
++        player.removeListener(this)
++        reset()
++        monitor.cancel()
++    }
++}
++
++private suspend fun decodeAudio(context: Context, uri: Uri, ffmpeg: Boolean, starting: () -> Unit, emit: (FloatArray) -> Unit, report: (String) -> Unit): FloatArray {
++    val temporary = if (uri.scheme == "http" || uri.scheme == "https") File.createTempFile("lt-analysis-", ".audio", context.cacheDir) else null
++    val extractor = MediaExtractor()
++    var decoder: MediaCodec? = null
++    try {
++        if (temporary != null) {
++            report("Connecting to lesson server")
++            val connection = URL(uri.toString()).openConnection().apply {
++                connectTimeout = 15_000
++                readTimeout = 15_000
++            }
++            connection.getInputStream().use { input ->
++                val total = connection.contentLength
++                var received = 0L
++                temporary.outputStream().use { output ->
++                    val buffer = ByteArray(65536)
++                    while (true) {
++                        currentCoroutineContext().ensureActive()
++                        val length = input.read(buffer)
++                        if (length < 0) break
++                        output.write(buffer, 0, length)
++                        received += length
++                        report(if (total > 0) "Downloading ${received * 100 / total}%" else "Downloading ${received / 1024} KB")
++                    }
++                }
++                require(total < 0 || received == total.toLong()) { "Incomplete lesson" }
++            }
++        }
++        starting()
++        if (ffmpeg) {
++            report("Decoding with FFmpeg")
++            val input = temporary ?: if (uri.scheme == "file") File(requireNotNull(uri.path)) else {
++                val copy = File.createTempFile("lt-content-", ".audio", context.cacheDir)
++                try {
++                    requireNotNull(context.contentResolver.openInputStream(uri)).use { stream ->
++                        copy.outputStream().use { stream.copyTo(it) }
++                    }
++                } catch (e: Exception) {
++                    copy.delete()
++                    throw e
++                }
++                copy
++            }
++            try {
++                return LessonFFmpeg(currentCoroutineContext().job, report, emit).decode(input.absolutePath)
++                    ?: error("FFmpeg could not decode this lesson")
++            } catch (e: LinkageError) {
++                throw IllegalStateException("FFmpeg unavailable", e)
++            } finally {
++                if (temporary == null && uri.scheme != "file") input.delete()
++            }
++        }
++        report("Opening lesson with Android")
++        if (temporary != null) extractor.setDataSource(temporary.absolutePath)
++        else extractor.setDataSource(context, uri, null)
++        val track = (0 until extractor.trackCount).firstOrNull {
++            extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
++        } ?: error("No audio track")
++        extractor.selectTrack(track)
++        val format = extractor.getTrackFormat(track)
++        report("Starting decoder")
++        val duration = if (format.containsKey(MediaFormat.KEY_DURATION)) format.getLong(MediaFormat.KEY_DURATION) else 0L
++        val codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!)
++        decoder = codec
++        codec.configure(format, null, null, 0)
++        codec.start()
++        val info = MediaCodec.BufferInfo()
++        var inputEnd = false
++        var outputEnd = false
++        var rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
++        var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
++        var encoding = AudioFormat.ENCODING_PCM_16BIT
++        val pcm = java.io.ByteArrayOutputStream()
++        var nextSample = 0.0
++        var sourceFrame = 0L
++        var previous = 0f
++        var lastProgress = android.os.SystemClock.elapsedRealtime()
++        var percent = -1L
++        while (!outputEnd) {
++            check(android.os.SystemClock.elapsedRealtime() - lastProgress < 30_000L) { "Decoder stalled, inputEnd=$inputEnd" }
++            currentCoroutineContext().ensureActive()
++            if (!inputEnd) {
++                val index = codec.dequeueInputBuffer(10_000)
++                if (index >= 0) {
++                    val buffer = codec.getInputBuffer(index)!!
++                    buffer.clear()
++                    val size = extractor.readSampleData(buffer, 0)
++                    if (size < 0) {
++                        codec.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
++                        inputEnd = true
++                        report("Finishing decode")
++                    } else {
++                        codec.queueInputBuffer(index, 0, size, extractor.sampleTime, 0)
++                        val value = if (duration > 0) extractor.sampleTime * 100 / duration else extractor.sampleTime / 1000000
++                        if (value != percent) {
++                            percent = value
++                            report(if (duration > 0) "Decoding ${value.coerceIn(0L, 99L)}%" else "Decoding ${value}s")
++                        }
++                        extractor.advance()
++                    }
++                    lastProgress = android.os.SystemClock.elapsedRealtime()
++                }
++            }
++            val index = codec.dequeueOutputBuffer(info, 10_000)
++            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
++                val output = codec.outputFormat
++                rate = output.getInteger(MediaFormat.KEY_SAMPLE_RATE)
++                channels = output.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
++                if (output.containsKey(MediaFormat.KEY_PCM_ENCODING)) encoding = output.getInteger(MediaFormat.KEY_PCM_ENCODING)
++                require(encoding == AudioFormat.ENCODING_PCM_16BIT || encoding == AudioFormat.ENCODING_PCM_FLOAT)
++            } else if (index >= 0) {
++                if (info.size > 0) lastProgress = android.os.SystemClock.elapsedRealtime()
++                val buffer = codec.getOutputBuffer(index)
++                if (buffer == null || info.size == 0) {
++                    outputEnd = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
++                    codec.releaseOutputBuffer(index, false)
++                    continue
++                }
++                buffer.order(ByteOrder.nativeOrder())
++                buffer.position(info.offset)
++                buffer.limit(info.offset + info.size)
++                val bytes = if (encoding == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2
++                while (buffer.remaining() >= channels * bytes) {
++                    var mono = 0f
++                    repeat(channels) {
++                        mono += if (bytes == 4) buffer.float else buffer.short / 32768f
++                    }
++                    mono /= channels
++                    while (nextSample <= sourceFrame) {
++                        val f = (nextSample - (sourceFrame-1)).coerceIn(0.0,1.0)
++                        val v = if (sourceFrame == 0L) mono else (previous + (mono-previous)*f).toFloat()
++                        val bits = v.toRawBits()
++                        repeat(4) { pcm.write(bits ushr (8*it) and 255) }
++                        nextSample += rate / 16000.0
++                    }
++                    previous = mono
++                    sourceFrame++
++                }
++                outputEnd = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
++                codec.releaseOutputBuffer(index, false)
++            }
++        }
++        val raw = pcm.toByteArray()
++        val data = java.nio.ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
++        return FloatArray(data.remaining()).also { data.get(it) }
++    } finally {
++        decoder?.release()
++        extractor.release()
++        temporary?.delete()
++    }
++}
++
++internal class LessonFFmpeg(private val job: Job, private val report: (String) -> Unit, private val emit: (FloatArray) -> Unit) {
++    init { System.loadLibrary("ltff") }
++    external fun decode(path: String): FloatArray?
++    fun chunk(samples: FloatArray) { job.ensureActive(); emit(samples) }
++    @Suppress("unused") // Called from the decoder on this job's IO thread.
++    fun progress(percent: Int) {
++        job.ensureActive()
++        report(if (percent < 0) "Decoding with FFmpeg" else "Decoding with FFmpeg $percent%")
++    }
++}
+diff --git a/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/service/SpeakerPauseDetector.kt b/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/service/SpeakerPauseDetector.kt
+new file mode 100644
+index 0000000..1fb4840
+--- /dev/null
++++ b/node_modules/react-native-track-player/android/src/main/java/com/doublesymmetry/trackplayer/service/SpeakerPauseDetector.kt
+@@ -0,0 +1,366 @@
++package com.doublesymmetry.trackplayer.service
++
++import ai.onnxruntime.OnnxTensor
++import ai.onnxruntime.OrtEnvironment
++import ai.onnxruntime.OrtSession
++import android.content.Context
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.ensureActive
++import java.io.File
++import java.nio.FloatBuffer
++import kotlinx.coroutines.channels.ReceiveChannel
++import kotlin.math.*
++
++/** Direct ONNX Runtime inference, with independent feature extraction and incremental verification. */
++internal class SpeakerPauseDetector(private val context: Context, private val report: (String) -> Unit) {
++    private val fs = 16000
++    private val window = 160000
++    private val step = 270
++    private val center = 495
++    private val powers = intArrayOf(0,1,2,4,3,5,6)
++    private data class Segment(val start: Int, val end: Int, val speaker: Int)
++    private val env = OrtEnvironment.getEnvironment()
++    private val povey = DoubleArray(400) { (.5-.5*cos(2*PI*it/399)).pow(.85) }
++    private fun mel(hz: Double) = 1127*ln(1+hz/700)
++    private val filters = Array(80) { m ->
++        val low = mel(20.0)+(mel(8000.0)-mel(20.0))*m/81
++        val mid = mel(20.0)+(mel(8000.0)-mel(20.0))*(m+1)/81
++        val high = mel(20.0)+(mel(8000.0)-mel(20.0))*(m+2)/81
++        DoubleArray(257) { k -> val f=mel(k*16000.0/512); max(0.0,min((f-low)/(mid-low),(high-f)/(high-mid))) }
++    }
++    private val bins = filters.map { row -> row.indexOfFirst { it > 0.0 }..row.indexOfLast { it > 0.0 } }
++    private fun dot(a: FloatArray,b: FloatArray): Float {
++        var s=0f; for(i in a.indices) s+=a[i]*b[i]; return s
++    }
++    private fun normalize(a: FloatArray): FloatArray {
++        val norm=sqrt(dot(a,a)).coerceAtLeast(1e-12f)
++        return FloatArray(a.size) { a[it]/norm }
++    }
++    private fun ranges(mask: BooleanArray): List<Pair<Int,Int>> {
++        val r=mutableListOf<Pair<Int,Int>>(); var i=0
++        while(i<mask.size) {
++            if(!mask[i]) { i++; continue }
++            val start=i; while(i<mask.size && mask[i]) i++
++            r.add(start to i)
++        }; return r
++    }
++    private fun fft(re: DoubleArray, im: DoubleArray) {
++        var j=0
++        for(i in 1 until 512) {
++            var bit=256
++            while(j and bit != 0) { j=j xor bit; bit=bit shr 1 }
++            j=j xor bit
++            if(i<j) { val r=re[i]; re[i]=re[j]; re[j]=r; val x=im[i]; im[i]=im[j]; im[j]=x }
++        }
++        var len=2
++        while(len<=512) {
++            val theta=-2*PI/len
++            val cr=cos(theta); val ci=sin(theta)
++            for(i in 0 until 512 step len) {
++                var wr=1.0; var wi=0.0
++                for(k in i until i+len/2) {
++                    val b=k+len/2; val r=re[b]*wr-im[b]*wi; val x=re[b]*wi+im[b]*wr
++                    re[b]=re[k]-r; im[b]=im[k]-x; re[k]+=r; im[k]+=x
++                    val nr=wr*cr-wi*ci; wi=wr*ci+wi*cr; wr=nr
++                }
++            }; len*=2
++        }
++    }
++    private fun embedding(session: OrtSession, a: FloatArray): FloatArray {
++        val frames=max(1,1+(a.size-400)/160)
++        val features=FloatArray(frames*80); val means=DoubleArray(80)
++        val re=DoubleArray(512); val im=DoubleArray(512)
++        for(t in 0 until frames) {
++            re.fill(0.0); im.fill(0.0)
++            var mean=0.0
++            for(i in 0 until 400) { re[i]=a.getOrElse(t*160+i){0f}.toDouble(); mean+=re[i] }
++            mean/=400
++            for(i in 0 until 400) re[i]-=mean
++            for(i in 399 downTo 1) re[i]-=.97*re[i-1]
++            re[0]*=.03
++            for(i in 0 until 400) re[i]*=povey[i]
++            fft(re,im)
++            for(i in 0..256) re[i]=re[i]*re[i]+im[i]*im[i]
++            for(m in 0 until 80) {
++                var power=0.0
++                for(k in bins[m]) power+=re[k]*filters[m][k]
++                val value=ln(max(power,1.1920929e-7)).toFloat()
++                features[t*80+m]=value; means[m]+=value
++            }
++        }
++        for(t in 0 until frames) for(m in 0 until 80) features[t*80+m]-=(means[m]/frames).toFloat()
++        OnnxTensor.createTensor(env,FloatBuffer.wrap(features),longArrayOf(1,frames.toLong(),80)).use { tensor ->
++            session.run(mapOf("x" to tensor)).use { result ->
++                val buffer=(result[0] as OnnxTensor).floatBuffer
++                val values=FloatArray(buffer.remaining()); buffer.get(values); return normalize(values)
++            }
++        }
++    }
++    private fun model(name: String): File {
++        val file=File(context.filesDir,"speaker-models/$name")
++        if(!file.exists()) {
++            file.parentFile?.mkdirs()
++            val temp=File(file.parentFile,"$name.tmp")
++            context.assets.open("speaker-models/$name").use { input -> temp.outputStream().use { input.copyTo(it) } }
++            check(temp.renameTo(file))
++        }
++        return file
++    }
++    suspend fun detect(input: ReceiveChannel<FloatArray>, publish: suspend (List<Long>, Long) -> Unit): List<Long> {
++        OrtSession.SessionOptions().use { options ->
++            options.setIntraOpNumThreads(2); options.setInterOpNumThreads(1)
++            env.createSession(model("segmentation.onnx").absolutePath,options).use { seg ->
++                env.createSession(model("embedding.onnx").absolutePath,options).use { emb ->
++                    return infer(seg,emb,input,publish)
++                }
++            }
++        }
++    }
++    private class Audio {
++        private val parts = java.util.TreeMap<Int, FloatArray>()
++        var size = 0
++        fun append(samples: FloatArray) {
++            require(samples.isNotEmpty())
++            parts[size] = samples
++            size += samples.size
++        }
++        fun slice(a: Int, b: Int): FloatArray {
++            require(a in 0..b && b <= size)
++            val out = FloatArray(b-a)
++            var i = a
++            while (i < b) {
++                val part = parts.floorEntry(i)!!
++                val end = min(b, part.key + part.value.size)
++                part.value.copyInto(out, i-a, i-part.key, end-part.key)
++                i = end
++            }
++            return out
++        }
++    }
++
++    private data class Match(val frame: Int, val mask: IntArray, val bit: Int, val score: Float)
++    private inner class Profiles {
++        val centers = arrayOfNulls<FloatArray>(2)
++        val total = IntArray(2)
++        val recent = mutableListOf<Match>()
++        var diff: FloatArray? = null
++
++        fun assign(frame: Int, mask: IntArray, vectors: Array<FloatArray?>): IntArray {
++            val slots = (0..2).filter { vectors[it] != null }
++                .sortedBy { slot -> mask.indexOfFirst { it and (1 shl slot) != 0 } }
++            val previous = diff
++            val teacher = centers[0]
++            val labels = IntArray(3) { -1 }
++            recent.removeAll { it.frame < frame-1067 }
++            // Score all slots against the same snapshot before updating either voice.
++            for ((index,slot) in slots.withIndex()) {
++                val v = vectors[slot]!!
++                val score = when {
++                    previous != null -> dot(v,previous)
++                    teacher != null -> dot(v,teacher)-.20f
++                    index == 0 -> 1f
++                    else -> -1f
++                }
++                val k = if (score < 0) 1 else 0
++                labels[slot] = k
++                if (k == 1 && previous != null) recent.add(Match(frame,mask,1 shl slot,score))
++                val old = centers[k]
++                if (old != null && abs(score) < .08f) continue
++                val weight = min(240,mask.count { it == (1 shl slot) })
++                centers[k] = if (old == null) v else normalize(FloatArray(v.size) { old[it]*total[k]+v[it]*weight })
++                total[k] += weight
++            }
++            centers[1]?.let { student -> diff = FloatArray(student.size) { centers[0]!![it]-student[it] } }
++            return labels
++        }
++    }
++
++    // Compare fresh local voice samples to the profiles from before this window.
++    private fun verify(stop: Int, p: Segment, t: Segment, known: Int, quiet: List<Pair<Int,Int>>,
++                       recent: List<Match>, score: (Int,Int) -> Float?): Int? {
++        val gaps = quiet.filter { it.second-it.first >= 1600 }
++        val x = stop*16
++        val silence = gaps.firstOrNull { x in it.first until it.second }
++        val left = max(p.start,min(silence?.first ?: x,p.end+960))
++        val right = min(t.end,max(silence?.second ?: x,t.start-960))
++        var lo = max(p.start,left-fs)
++        var hi = minOf(t.end,right+fs,known)
++        for ((a,b) in gaps) {
++            if (left-b >= 4000 && b-a >= 4800) lo = max(lo,b)
++            if (a-right >= 2000 && b-a >= 2400) hi = min(hi,a)
++        }
++        val before = score(lo,left)
++        val after = score(right,hi)
++        val gap = right-left
++        // Without 100 ms of quiet, reject a turn if the next voice favors the teacher.
++        if (silence == null && after != null && after > 0f) return null
++        if (before != null && before < 0 && after != null && after < -.20f &&
++            left-lo >= 6400 && (score(max(0,left-24000),left) ?: 0f) < -.15f) return null
++        if (after != null && after > .20f && gap < 8000) return null
++        if (gap <= 0 && t.start == p.end && hi-right < 3200) return null
++        if (after != null && after > -.15f && gap < 8000) {
++            val onset = (t.start-360)/step
++            val matches = recent.filter { m -> (onset until onset+8).any {
++                (m.mask.getOrNull(it-m.frame) ?: 0) and m.bit != 0
++            } }
++            if (matches.isNotEmpty() && matches.all { it.score > -.05f }) return null
++        }
++        if (after != null && abs(after) < .05f && hi-right < 8800) {
++            for ((i,g) in gaps.withIndex()) {
++                val (a,b) = g
++                if (a-right !in 1..12800 || b-a < 8000 || b >= known) continue
++                val end = minOf(known,b+fs,gaps.getOrNull(i+1)?.first ?: known)
++                if (end-b >= 3200 && abs(score(right,a) ?: 1f) < .05f &&
++                    (score(b,end) ?: 0f) < -.20f) return (a+3200)/16
++            }
++        }
++        return stop
++    }
++
++    private suspend fun infer(seg: OrtSession, emb: OrtSession, input: ReceiveChannel<FloatArray>,
++                              publish: suspend (List<Long>, Long) -> Unit): List<Long> {
++        val audio = Audio()
++        val profiles = Profiles()
++        val stride = window-fs
++        val iterator = input.iterator()
++        var votes = Array(2) { FloatArray(0) }
++        var weight = FloatArray(0)
++        var unknown = BooleanArray(0)
++        val quiet = mutableListOf<Pair<Int,Int>>()
++        val gaps = mutableListOf<Pair<Int,Int>>()
++        var gapIndex = 0
++        var last = -1
++        val onsets = java.util.TreeSet<Int>()
++        val raw = mutableSetOf<Int>()
++        val stops = sortedSetOf<Long>()
++        var start = 0
++        while (true) {
++            currentCoroutineContext().ensureActive()
++            while (audio.size <= start+window && iterator.hasNext()) audio.append(iterator.next())
++            require(audio.size > start)
++            val final = audio.size <= start+window
++            val actual = min(window,audio.size-start)
++            val known = start+actual
++            report("Analyzing through ${known/fs}s • ${stops.size} stops")
++            val x = audio.slice(start,known).copyOf(window)
++            for (i in (if (start==0) 0 else fs) until actual) if (abs(x[i]) >= .01f) {
++                val at = start+i
++                if (last >= 0 && at-last >= 800) quiet.add(last+1 to at)
++                if (last >= 0 && at-last >= 2400) gaps.add(last+1 to at)
++                last = at
++            }
++            val mask=OnnxTensor.createTensor(env,FloatBuffer.wrap(x),longArrayOf(1,1,window.toLong())).use { t ->
++                seg.run(mapOf("x" to t)).use { r ->
++                    val b=(r[0] as OnnxTensor).floatBuffer
++                    IntArray(b.remaining()/7) {
++                        var best=0; var value=Float.NEGATIVE_INFINITY
++                        for(k in 0..6) { val score=b.get(); if(score>value) { best=k;value=score } }
++                        powers[best]
++                    }
++                }
++            }
++            val vectors=arrayOfNulls<FloatArray>(3)
++            for(l in 0..2) {
++                val exclusive=BooleanArray(mask.size){mask[it]==(1 shl l)}
++                if(exclusive.count{it}*step<fs/2) continue
++                val chunks=ranges(exclusive).map { (a,b) -> max(0,center+a*step-step/2) to min(actual,center+b*step-step/2) }.filter{it.second>it.first}
++                val length=chunks.sumOf{it.second-it.first}
++                if(length<fs/2)continue
++                val speech=FloatArray(length); var off=0
++                for((a,b) in chunks) { x.copyInto(speech,off,a,b); off+=b-a }
++                vectors[l]=embedding(emb,speech)
++            }
++            val frame = (start.toDouble()/step).roundToInt()
++            val previous = profiles.diff
++            val labels = profiles.assign(frame,mask,vectors)
++            val local = previous ?: profiles.diff
++            val n = if (final) (known+step-1)/step else ((start+stride).toDouble()/step).roundToInt()
++            if (weight.size < max(n,frame+mask.size)) {
++                val capacity = max(n,frame+mask.size)*2
++                weight = weight.copyOf(capacity)
++                unknown = unknown.copyOf(capacity)
++                votes = Array(2) { votes[it].copyOf(capacity) }
++            }
++            for ((i,m) in mask.withIndex()) {
++                val taper = .1f+.9f*min(1f,min(i,mask.lastIndex-i)/59f)
++                weight[frame+i] += taper
++                var active = 0
++                for (l in 0..2) if (m and (1 shl l) != 0) {
++                    if (labels[l]>=0) active = active or (1 shl labels[l])
++                    else if (m == 1 shl l) unknown[frame+i] = true
++                }
++                for (k in 0..1) if (active and (1 shl k) != 0) votes[k][frame+i] += taper
++            }
++            val segments = mutableListOf<Segment>()
++            for (k in 0..1) {
++                val active = BooleanArray(n) { weight[it]>0 && votes[k][it]*2>=weight[it] }
++                for ((a,b) in ranges(BooleanArray(n){!active[it]}))
++                    if (a>0 && b<n && (b-a)*step<8000) active.fill(true,a,b)
++                for ((a,b) in ranges(active)) if ((b-a)*step>=4800)
++                    segments.add(Segment(360+a*step,360+b*step,k))
++            }
++            segments.sortBy { it.start }
++            val until = if (final) known else n*step-fs
++            fun duplicate(at: Int) = (onsets.ceiling(at-3999) ?: Int.MAX_VALUE) < at+4000
++            val moved = mutableListOf<Pair<Int,Int>>()
++            for ((p,t) in segments.zipWithNext()) {
++                if (p.speaker!=0 || t.speaker!=1 || t.start !in p.end..until || duplicate(t.start)) continue
++                onsets.add(t.start)
++                val stop = min(p.end+3200,(p.end+t.start)/2)/16
++                raw.add(stop)
++                val value = if (local == null) stop else verify(stop,p,t,known,quiet,profiles.recent) { a,b ->
++                    if (b-a<1600) null else dot(embedding(emb,audio.slice(a,b)),local)
++                }
++                if (value == stop) stops.add(stop.toLong()) else if (value != null) moved.add(stop to value)
++            }
++            // A very short answer can have no usable embedding.
++            for ((a,b) in ranges(BooleanArray(n){unknown[it] && votes[0][it]==0f && votes[1][it]==0f})) {
++                val onset = 360+a*step
++                if (onset>until || (b-a)*step<1920 || duplicate(onset)) continue
++                val p = segments.lastOrNull { it.start < onset } ?: continue
++                if (p.speaker!=0 || p.end>=onset) continue
++                val stop = min(p.end+3200,(p.end+onset)/2)
++                val g = quiet.lastOrNull { it.first<=stop } ?: continue
++                val lo = max(g.first,p.end-1600)
++                val hi = min(g.second,onset+1600)
++                if (hi-lo>=8000 && min(stop-lo,hi-stop)>=800 && hi>=onset-1600) {
++                    onsets.add(onset)
++                    raw.add(stop/16)
++                    stops.add(stop/16L)
++                }
++            }
++            // Each long silence is tested once, after the following speech is available.
++            while (gapIndex < gaps.size) {
++                val (a,b) = gaps[gapIndex]
++                if (!final && b+34400>known) break
++                val i = gapIndex++
++                val diff = profiles.diff ?: continue
++                if (b-a<12000 || duplicate(b)) continue
++                val lo = max(gaps.getOrNull(i-1)?.second ?: 0,a-32000)
++                val hi = min(gaps.getOrNull(i+1)?.first ?: known,b+32000)
++                if (a-lo<4000 || hi-b<4000) continue
++                currentCoroutineContext().ensureActive()
++                val before = dot(embedding(emb,audio.slice(lo,a)),diff)
++                val required = when {
++                    before >= .07f -> -.07f
++                    // Allow an ambiguous prompt only before a clear student answer.
++                    b-a >= fs && abs(before) < .07f -> -.35f
++                    else -> continue
++                }
++                if (dot(embedding(emb,audio.slice(b,hi)),diff) <= required) {
++                    onsets.add(b)
++                    raw.add((a+3200)/16)
++                    stops.add((a+3200)/16L)
++                }
++            }
++            for ((old,new) in moved) if (raw.none { it!=old && abs(it-new)<250 }) stops.add(new.toLong())
++            if (final) return stops.toList()
++            var safe = known-5*fs
++            if (last>=0) safe = min(safe,last+3200)
++            for (i in gapIndex until gaps.size) if (gaps[i].second-gaps[i].first>=12000)
++                safe = min(safe,gaps[i].first+3200)
++            publish(stops.toList(),safe/16L)
++            start += stride
++        }
++    }
++}
 diff --git a/node_modules/react-native-track-player/ios/Models/Track.swift b/node_modules/react-native-track-player/ios/Models/Track.swift
+index 0c4cc61..e7d9d14 100644
 --- a/node_modules/react-native-track-player/ios/Models/Track.swift
 +++ b/node_modules/react-native-track-player/ios/Models/Track.swift
-@@ -23,6 +23,7 @@
+@@ -23,6 +23,7 @@ class Track: AudioItem, TimePitching, AssetOptionsProviding {
      var duration: Double?
      var artworkURL: MediaURL?
      let headers: [String: Any]?
@@ -9,7 +920,7 @@ diff --git a/node_modules/react-native-track-player/ios/Models/Track.swift b/nod
      var userAgent: String?
      let pitchAlgorithm: String?
      var isLiveStream: Bool?
-@@ -36,6 +37,7 @@
+@@ -36,6 +37,7 @@ class Track: AudioItem, TimePitching, AssetOptionsProviding {
          guard let url = MediaURL(object: dictionary["url"]) else { return nil }
          self.url = url
          self.headers = dictionary["headers"] as? [String: Any]
@@ -17,7 +928,7 @@ diff --git a/node_modules/react-native-track-player/ios/Models/Track.swift b/nod
          self.userAgent = dictionary["userAgent"] as? String
          self.pitchAlgorithm = dictionary["pitchAlgorithm"] as? String
  
-@@ -125,6 +127,10 @@
+@@ -125,6 +127,10 @@ class Track: AudioItem, TimePitching, AssetOptionsProviding {
  
      func getAssetOptions() -> [String: Any] {
          var options: [String: Any] = [:]
@@ -28,3 +939,119 @@ diff --git a/node_modules/react-native-track-player/ios/Models/Track.swift b/nod
          if let headers = headers {
              options["AVURLAssetHTTPHeaderFieldsKey"] = headers
          }
+diff --git a/node_modules/react-native-track-player/ios/TrackPlayer.swift b/node_modules/react-native-track-player/ios/TrackPlayer.swift
+index 92f2c54..e14138b 100644
+--- a/node_modules/react-native-track-player/ios/TrackPlayer.swift
++++ b/node_modules/react-native-track-player/ios/TrackPlayer.swift
+@@ -18,6 +18,18 @@ public class NativeTrackPlayerImpl: NSObject, AudioSessionControllerDelegate {
+ 
+     private var hasInitialized = false
+     private let player = QueuedAudioPlayer()
++    #if LT_IOS_AUTOPAUSE
++    // Opt-in integration point for an iOS implementation of the speaker analyzer.
++    // Implement this provider with a cache of analyzed lesson URLs, returning seconds.
++    public static var autoPauseProvider: ((String) -> [Double]?)?
++    private var autoPauseEnabled = false
++    private var autoPauseClock = AutoPauseClock()
++    private func reloadAutoPauseStops() {
++        let track = player.currentItem as? Track
++        let stops = track.flatMap { NativeTrackPlayerImpl.autoPauseProvider?($0.getSourceUrl()) } ?? []
++        autoPauseClock.load(stops: stops, position: player.currentTime)
++    }
++    #endif
+     private let audioSessionController = AudioSessionController.shared
+     private var shouldEmitProgressEvent: Bool = false
+     private var shouldResumePlaybackAfterInterruptionEnds: Bool = false
+@@ -283,6 +295,12 @@ public class NativeTrackPlayerImpl: NSObject, AudioSessionControllerDelegate {
+                 )
+             }
+ 
++        #if LT_IOS_AUTOPAUSE
++        if let enabled = options["autoPauseSilencesIOS"] as? Bool {
++            autoPauseEnabled = enabled
++            reloadAutoPauseStops()
++        }
++        #endif
+         configureProgressUpdateEvent(
+             interval: ((options["progressUpdateEventInterval"] as? NSNumber) ?? 0).doubleValue
+         )
+@@ -295,6 +313,11 @@ public class NativeTrackPlayerImpl: NSObject, AudioSessionControllerDelegate {
+         self.player.timeEventFrequency = shouldEmitProgressEvent
+             ? .custom(time: CMTime(seconds: interval, preferredTimescale: 1000))
+             : .everySecond
++        #if LT_IOS_AUTOPAUSE
++        if autoPauseEnabled {
++            self.player.timeEventFrequency = .custom(time: CMTime(seconds: 0.05, preferredTimescale: 1000))
++        }
++        #endif
+     }
+ 
+     @objc
+@@ -502,6 +525,9 @@ public class NativeTrackPlayerImpl: NSObject, AudioSessionControllerDelegate {
+ 
+     @objc
+     public func seekTo(time: Double, resolve: RCTPromiseResolveBlock, reject: RCTPromiseRejectBlock) {
++        #if LT_IOS_AUTOPAUSE
++        autoPauseClock.arm(position: time)
++        #endif
+         if (rejectWhenNotInitialized(reject: reject)) { return }
+ 
+         player.seek(to: time)
+@@ -751,6 +777,9 @@ public class NativeTrackPlayerImpl: NSObject, AudioSessionControllerDelegate {
+         lastPosition: Double?
+     ) {
+ 
++        #if LT_IOS_AUTOPAUSE
++        reloadAutoPauseStops()
++        #endif
+         if let item = item {
+             DispatchQueue.main.async {
+                 UIApplication.shared.beginReceivingRemoteControlEvents();
+@@ -790,6 +819,12 @@ public class NativeTrackPlayerImpl: NSObject, AudioSessionControllerDelegate {
+     }
+ 
+     func handleAudioPlayerSecondElapse(seconds: Double) {
++        #if LT_IOS_AUTOPAUSE
++        if autoPauseEnabled && player.playerState == .playing &&
++            autoPauseClock.crossed(position: player.currentTime) {
++            player.pause()
++        }
++        #endif
+         // because you cannot prevent the `event.secondElapse` from firing
+         // do not emit an event if `progressUpdateEventInterval` is nil
+         // additionally, there are certain instances in which this event is emitted
+diff --git a/node_modules/react-native-track-player/ios/Utils/AutoPauseClock.swift b/node_modules/react-native-track-player/ios/Utils/AutoPauseClock.swift
+new file mode 100644
+index 0000000..c3bfa67
+--- /dev/null
++++ b/node_modules/react-native-track-player/ios/Utils/AutoPauseClock.swift
+@@ -0,0 +1,29 @@
++// Experimental integration hook. Not enabled in normal iOS builds.
++#if LT_IOS_AUTOPAUSE
++import Foundation
++
++struct AutoPauseClock {
++    private var stops: [Double] = []
++    private var next = 0
++    private var last = 0.0
++
++    mutating func load(stops: [Double], position: Double) {
++        self.stops = Array(Set(stops.filter { $0.isFinite && $0 >= 0 })).sorted()
++        arm(position: position)
++    }
++
++    mutating func arm(position: Double) {
++        last = position
++        next = stops.firstIndex(where: { $0 > position + 0.025 }) ?? stops.count
++    }
++
++    mutating func crossed(position: Double) -> Bool {
++        // A backward seek re-arms earlier boundaries. Resuming consumes no additional stop.
++        if position < last - 0.025 { arm(position: position) }
++        last = position
++        guard next < stops.count && position >= stops[next] else { return false }
++        next += 1
++        return true
++    }
++}
++#endif

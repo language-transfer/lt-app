@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Platform } from "react-native";
 import TrackPlayer, {
   AndroidAudioContentType,
   AppKilledPlaybackBehavior,
@@ -46,6 +47,9 @@ export type LessonAudioControls = {
   toggle: () => Promise<void>;
   seekTo: (seconds: number, options?: { log?: boolean }) => Promise<void>;
   skipBack: (seconds?: number) => Promise<void>;
+  autoPauseEnabled: boolean;
+  autoPauseStatus: string;
+  setAutoPauseEnabled: (enabled: boolean) => Promise<void>;
 };
 
 const CAPABILITIES: Capability[] = [
@@ -65,11 +69,14 @@ const NOTIFICATION_CAPABILITIES: Capability[] = [
   Capability.JumpBackward,
   Capability.Stop,
 ];
-const BASE_UPDATE_OPTIONS: UpdateOptions = {
+type AutoPauseOptions = UpdateOptions & { android: NonNullable<UpdateOptions["android"]> & { autoPauseSilences: boolean } };
+
+const BASE_UPDATE_OPTIONS: AutoPauseOptions = {
   android: {
     appKilledPlaybackBehavior:
       AppKilledPlaybackBehavior.StopPlaybackAndRemoveNotification,
     alwaysPauseOnInterruption: true,
+    autoPauseSilences: false,
   },
   capabilities: CAPABILITIES,
   notificationCapabilities: NOTIFICATION_CAPABILITIES,
@@ -222,6 +229,7 @@ export const useLessonAudio = (
   lesson: number
 ): LessonAudioControls => {
   const [playerReady, setPlayerReady] = useState(false);
+  const [autoPauseEnabled, setAutoPauseState] = useState(BASE_UPDATE_OPTIONS.android.autoPauseSilences);
   const [duration, setDuration] = useState(0);
   const [loadError, setLoadError] = useState<AudioError | null>(null);
   const lastPersistTimeRef = useRef(0);
@@ -453,6 +461,43 @@ export const useLessonAudio = (
     [isCurrentLessonActive, progress.position, seekTo, logPlayerEvent]
   );
 
+  const [autoPauseStatus, setAutoPauseStatus] = useState("");
+  useEffect(() => {
+    setAutoPauseStatus("");
+    if (Platform.OS !== "android" || !autoPauseEnabled || !playerReady || !isCurrentLessonActive) return;
+    // useProgress drops updates while the playback position is stationary.
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      try {
+        const progress = await TrackPlayer.getProgress() as { autoPauseStatus?: string };
+        if (active) setAutoPauseStatus(progress.autoPauseStatus || "Waiting for lesson");
+      } catch {
+        if (active) setAutoPauseStatus("Progress unavailable");
+      }
+      if (active) timer = setTimeout(poll, 750);
+    };
+    void poll();
+    return () => {
+      active = false;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [autoPauseEnabled, course, lesson, playerReady, isCurrentLessonActive]);
+
+  const setAutoPauseEnabled = useCallback(async (enabled: boolean) => {
+    if (Platform.OS !== "android") return;
+    const previous = BASE_UPDATE_OPTIONS.android.autoPauseSilences;
+    BASE_UPDATE_OPTIONS.android.autoPauseSilences = enabled;
+    try {
+      const color = colorToInt(CourseData.getCourseUIColors(course).background);
+      await TrackPlayer.updateOptions(color != null ? { ...BASE_UPDATE_OPTIONS, color } : BASE_UPDATE_OPTIONS);
+      setAutoPauseState(enabled);
+    } catch (error) {
+      BASE_UPDATE_OPTIONS.android.autoPauseSilences = previous;
+      throw error;
+    }
+  }, [course]);
+
   const playbackError =
     playbackStatus === State.Error ? playbackState.error : null;
   const error =
@@ -483,5 +528,8 @@ export const useLessonAudio = (
     toggle,
     seekTo,
     skipBack,
+    autoPauseEnabled,
+    autoPauseStatus,
+    setAutoPauseEnabled,
   };
 };
